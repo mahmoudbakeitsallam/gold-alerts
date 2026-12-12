@@ -240,17 +240,40 @@ def save_state(s):
         json.dump(s, f, ensure_ascii=False, indent=1)
 
 
+def _updates():
+    r = requests.get(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/getUpdates", timeout=20).json()
+    return r.get("result", [])
+
+
 def resolve_chat_id():
+    """Where to send: TELEGRAM_CHAT_ID setting -> a Telegram CHANNEL the bot was added to as admin
+    -> your private chat with the bot. Found ids are saved in the state file."""
     global TELEGRAM_CHAT_ID
     if TELEGRAM_CHAT_ID or not TELEGRAM_TOKEN:
         return TELEGRAM_CHAT_ID
     st = load_state()
-    if st.get("_chat_id"):
-        TELEGRAM_CHAT_ID = str(st["_chat_id"])
+    if st.get("_channel_id"):
+        TELEGRAM_CHAT_ID = str(st["_channel_id"])
         return TELEGRAM_CHAT_ID
     try:
-        r = requests.get(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/getUpdates", timeout=20).json()
-        ids = [u["message"]["chat"]["id"] for u in r.get("result", []) if "message" in u]
+        ups = _updates()
+        chans = []
+        for u in ups:
+            for k in ("channel_post", "my_chat_member", "edited_channel_post"):
+                ch = (u.get(k) or {}).get("chat") or {}
+                if ch.get("type") == "channel":
+                    chans.append((ch["id"], ch.get("title", "")))
+        if chans:
+            cid, title = chans[-1]
+            st["_channel_id"] = str(cid)
+            save_state(st)
+            TELEGRAM_CHAT_ID = str(cid)
+            print(f"[telegram] channel found: {title} ({cid}) - alerts go to the channel")
+            return TELEGRAM_CHAT_ID
+        if st.get("_chat_id"):
+            TELEGRAM_CHAT_ID = str(st["_chat_id"])
+            return TELEGRAM_CHAT_ID
+        ids = [u["message"]["chat"]["id"] for u in ups if "message" in u]
         if ids:
             TELEGRAM_CHAT_ID = str(ids[-1])
             st["_chat_id"] = TELEGRAM_CHAT_ID
@@ -258,6 +281,8 @@ def resolve_chat_id():
             print("[telegram] chat id found:", TELEGRAM_CHAT_ID)
     except Exception as e:
         print("[telegram] could not read updates:", e)
+        if st.get("_chat_id"):
+            TELEGRAM_CHAT_ID = str(st["_chat_id"])
     if not TELEGRAM_CHAT_ID:
         print("[telegram] no chat id yet - send any message (e.g. /start) to your bot, then run again")
     return TELEGRAM_CHAT_ID
@@ -296,7 +321,10 @@ def run(send=True):
     sigs, bars, lv, prev = all_signals(df5)
     now = pd.Timestamp.now(tz=NY)
     if send:
+        had = bool(load_state().get("_channel_id"))
         resolve_chat_id()
+        if not had and load_state().get("_channel_id"):
+            tg_send("✅ قناة تنبيهات الذهب اشتغلت - التنبيهات هتوصل هنا (XAU M30)")
     state = load_state()
     sent = set(state.get("sent", []))
     new = []
