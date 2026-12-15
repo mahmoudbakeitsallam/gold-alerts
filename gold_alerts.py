@@ -74,7 +74,7 @@ PARTIAL_PCT = 50           # rule 6
 TREND_PARTIAL_USD = 40.0   # rule 6
 CLOSE_BEFORE_MIN = 30      # close everything 30 min before 17:00 NY
 SKIP_FIRST_BAR = True      # no entry on the first 30m bar of the session (VWAP not formed)
-MAX_ALERT_AGE_MIN = 120    # never send alerts older than this (first run / long delays)
+MAX_ALERT_AGE_MIN = 20     # never send alerts older than this (first run / long delays)
 
 STATE_FILE = "gold_alerts_state.json"
 NY = "America/New_York"
@@ -361,7 +361,7 @@ def simulate_session(b30, b5, L, prev_vw, avg_move, sideways, now):
             return f"VWAP trade {st['nvw']}/{MAX_VWAP_TRADES}"
         return ""
 
-    def open_pos(d, rule, t, price, i, why, frm=None, pl_old=None):
+    def open_pos(d, rule, t, price, i, why, frm=None, pl_old=None, old_pid=None):
         p = Pos(d, price, rule, t)
         p.bar = i
         if rule == "SWP":
@@ -374,18 +374,19 @@ def simulate_session(b30, b5, L, prev_vw, avg_move, sideways, now):
             p.target = price + d * TREND_PARTIAL_USD
         st["pos"] = p
         add("FLIP" if frm else "ENTRY", t, d=d, rule=rule, price=price, sl=p.sl, target=p.target,
-            why=why, count=count_txt(rule), frm=frm, pl_old=pl_old)
+            why=why, count=count_txt(rule), frm=frm, pl_old=pl_old, pid=str(t), old_pid=old_pid)
 
     def close_pos(t, price, why):
         p = st["pos"]
-        add("EXIT", t, d=p.dir, price=price, entry=p.entry, pl=(price - p.entry) * p.dir, why=why, half=p.half)
+        add("EXIT", t, d=p.dir, price=price, entry=p.entry, pl=(price - p.entry) * p.dir, why=why, half=p.half,
+            pid=str(p.t))
         st["pos"] = None
 
     def flip(d, rule, t, price, i, why):
         p = st["pos"]
         pl = (price - p.entry) * p.dir
         st["pos"] = None
-        open_pos(d, rule, t, price, i, why, frm=p.dir, pl_old=pl)
+        open_pos(d, rule, t, price, i, why, frm=p.dir, pl_old=pl, old_pid=str(p.t))
         ev[-1]["frm_half"] = p.half
 
     def profit_ok(p):
@@ -415,7 +416,8 @@ def simulate_session(b30, b5, L, prev_vw, avg_move, sideways, now):
             if p.target and not p.half and ((r["High"] >= p.target) if p.dir > 0 else (r["Low"] <= p.target)):
                 p.half = True
                 p.sl = p.entry
-                add("PARTIAL", te, d=p.dir, price=p.target, entry=p.entry, pl=abs(p.target - p.entry))
+                add("PARTIAL", te, d=p.dir, price=p.target, entry=p.entry, pl=abs(p.target - p.entry),
+                    pid=str(p.t))
         if t_close > cut:
             continue
         ci, vi = c[i], vw[i]
@@ -646,11 +648,19 @@ def run(send=True):
     state = load_state()
     sent = set(state.get("sent", []))
     new = 0
+    live = set(state.get("live", []))          # trades whose entry message was sent
     for e in evs:
         key = event_key(e)
         if key in sent:
             continue
-        if now - e["t"] > pd.Timedelta(minutes=MAX_ALERT_AGE_MIN):
+        too_old = now - e["t"] > pd.Timedelta(minutes=MAX_ALERT_AGE_MIN)
+        k = e["kind"]
+        if k in ("PARTIAL", "EXIT") and e.get("pid") not in live:
+            sent.add(key)                     # entry never sent -> no TP / stop / close message
+            continue
+        if k == "FLIP" and e.get("old_pid") not in live and not too_old:
+            e = dict(e, kind="ENTRY")         # old trade unknown to the channel -> plain entry
+        if too_old:
             sent.add(key)                     # too old: remember it, do not send
             continue
         msg = fmt(e)
@@ -659,7 +669,10 @@ def run(send=True):
         if not send or tg_send(msg):
             sent.add(key)
             new += 1
+            if e.get("pid") and e["kind"] in ("ENTRY", "FLIP"):
+                live.add(e["pid"])
     state["sent"] = sorted(sent)[-3000:]
+    state["live"] = sorted(live)[-500:]
     save_state(state)
     print(f"[{now:%Y-%m-%d %H:%M} NY] new messages: {new}")
 
