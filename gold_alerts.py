@@ -49,6 +49,7 @@ TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")   # empty = found automatically (channel / chat)
 
 SYMBOL = "GC=F"            # Yahoo gold futures (prices are a few $ away from spot XAUUSD)
+SPOT_SYMBOL = "XAUUSD=X"   # Yahoo spot gold - prices shown in messages = spot (like MT5)
 SYMBOL_NAME = "XAUUSD"
 BAR_MINUTES = 30
 VALUE_AREA_PCT = 0.70
@@ -81,17 +82,44 @@ NY = "America/New_York"
 
 
 # ---------------------------------------------------------------- data
-def download():
+def _yf(sym):
     import yfinance as yf
-    df = yf.download(SYMBOL, period="45d", interval="5m", auto_adjust=False, progress=False)
+    try:
+        df = yf.download(sym, period="45d", interval="5m", auto_adjust=False, progress=False)
+    except Exception as ex:
+        print(f"download {sym} failed: {ex}")
+        return None
     if df is None or not len(df):
-        sys.exit("No data from Yahoo")
+        return None
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
     df = df[["Open", "High", "Low", "Close", "Volume"]].dropna().astype(float)
     if df.index.tz is None:
         df.index = df.index.tz_localize("UTC")
     return df.tz_convert(NY)
+
+
+def download():
+    """Futures volume + SPOT prices (so the levels match XAUUSD on MT5 / TradingView).
+    Spot prices come from SPOT_SYMBOL; where a spot bar is missing, futures price minus the
+    futures-spot gap (basis) is used. If spot data fails, futures minus the last known gap."""
+    fut = _yf(SYMBOL)
+    if fut is None:
+        sys.exit("No data from Yahoo")
+    spot = _yf(SPOT_SYMBOL)
+    if spot is None or len(spot) < 100:
+        print("spot data not available - using futures prices")
+        return fut
+    j = fut.join(spot[["Open", "High", "Low", "Close"]], rsuffix="_s", how="left")
+    basis = (j["Close"] - j["Close_s"])
+    basis = basis.where(basis.abs() < 150).rolling(12, min_periods=1).median().ffill().bfill()
+    out = fut.copy()
+    for c in ("Open", "High", "Low", "Close"):
+        out[c] = j[c + "_s"].where(j[c + "_s"].notna(), j[c] - basis)
+    out["High"] = out[["Open", "High", "Close"]].max(axis=1)
+    out["Low"] = out[["Open", "Low", "Close"]].min(axis=1)
+    print(f"spot prices on · futures-spot gap now {basis.iloc[-1]:.2f}$ · spot bars {j['Close_s'].notna().mean():.0%}")
+    return out
 
 
 def session_id(idx):
@@ -316,6 +344,7 @@ def simulate_session(b30, b5, L, prev_vw, avg_move, sideways, now):
     zone = None
     ext = 0
     first_rev_done = False
+    first_raw = 0
     day_hi = day_lo = day_open
 
     def add(kind, t, **kw):
@@ -436,9 +465,12 @@ def simulate_session(b30, b5, L, prev_vw, avg_move, sideways, now):
             continue
 
         # ================= normal day: Value Area lines (+ two VWAPs when the VA is wide)
-        if first and SKIP_FIRST_BAR:
-            continue                                      # read only - the zone is not consumed
         raw = 1 if ci > vah else (-1 if ci < val else 0)
+        if first and SKIP_FIRST_BAR:
+            first_raw = raw                               # read only - a break is not consumed
+            continue
+        if zone is None and first_raw and raw == 0:
+            zone = first_raw                              # opened outside the VA, came back in = sweep
         sig, rule, line, why = 0, None, None, ""
         if zone is not None and raw != zone:
             if raw == 1:
@@ -470,6 +502,10 @@ def simulate_session(b30, b5, L, prev_vw, avg_move, sideways, now):
             continue
 
         # ---- flat
+        if sig != 0 and rule == "SWP" and st["nflip"] < MAX_VA_FLIPS:   # VA sweep = entry on any day
+            st["nflip"] += 1
+            open_pos(sig, "SWP", t_close, ci, i, why)
+            continue
         if narrow:                                        # rule 1: narrow VA -> wait for the break
             if sig != 0 and rule == "BRK":
                 open_pos(sig, "BRK", t_close, ci, i, why)
